@@ -1,28 +1,86 @@
 import csv
 import io
+import zipfile
 import mysql.connector
 from datetime import date, datetime
 from flask import (Flask, render_template, request, redirect, jsonify, abort,
-                   Response, send_file, flash)
+                   Response, send_file, flash, session)
+from werkzeug.security import check_password_hash, generate_password_hash
+
+# Conexion al servidor MySQL de XAMPP (los datos del servidor estan en bd.py)
+from bd import conectar
+# Reglas del negocio (guia 12): no usan Flask ni MySQL y se prueban con pruebas.py
+from reglas import (TAMANO_MAXIMO_KB, validarNombreTamano, validarVencimiento, estadoArchivo,
+                    evaluarEstado, permitido, validarClave)
 
 app = Flask(__name__)
 app.json.sort_keys = False
-# La clave secreta la necesita flash() para mostrar mensajes entre paginas
+# La clave secreta la necesitan flash() y session (el login) para guardar datos entre paginas
 app.secret_key = "expedientes-digitales-tarea3"
 
-# Reglas de los archivos que se pueden subir
-EXTENSIONES_PERMITIDAS = [".pdf", ".doc", ".docx"]
-# El MySQL de XAMPP trae max_allowed_packet = 1M. Con 500 KB el archivo
-# siempre cabe en la sentencia INSERT sin cortar la conexion.
-TAMANO_MAXIMO_KB = 500
-TAMANO_MAXIMO = TAMANO_MAXIMO_KB * 1024
+# Extensiones que el navegador puede mostrar como imagen
+EXTENSIONES_IMAGEN = [".jpg", ".jpeg", ".png"]
+# Roles del login
+ROLES = ["administrador", "visualizador"]
 # Dias antes del vencimiento en que un documento se marca "por vencer"
 DIAS_AVISO = 30
 
 
-def conectar():
-    # Servidor MySQL de XAMPP: usuario root y contrasena vacia
-    return mysql.connector.connect(host="localhost", user="root", password="", database="hospital")
+
+# ---------------------------------------------------------------------
+# Login y permisos
+#   administrador = Recursos Humanos: ve todo, registra, modifica,
+#                   sube y quita documentos, y crea las cuentas.
+#   visualizador  = Direccion, jefaturas o auditoria: solo mira y descarga.
+# ---------------------------------------------------------------------
+def esAdmin():
+    return session.get("rol") == "administrador"
+
+
+def soloAdmin():
+    # Segunda revision dentro de las rutas que CAMBIAN algo (registrar, editar,
+    # subir, quitar, eliminar). revisarAcceso ya las protege; esto es por si acaso.
+    if not esAdmin():
+        abort(403)
+
+
+@app.context_processor
+def datosParaPlantillas():
+    # esAdmin queda disponible en todas las plantillas para mostrar u ocultar botones.
+    # hoy (guia 13, reto 1): la fecha que se muestra en el pie de todas las paginas.
+    return {"esAdmin": esAdmin(), "hoy": date.today()}
+
+
+# Rutas que se abren sin haber iniciado sesion
+RUTAS_LIBRES = ("/login", "/logout", "/static/")
+
+
+@app.before_request
+def revisarAcceso():
+    """Se ejecuta antes de CADA ruta (guia 12): decide si la persona puede entrar.
+    Si devuelve algo, esa es la respuesta; si devuelve None, la ruta sigue normal."""
+    if request.path.startswith(RUTAS_LIBRES):
+        return None
+    if request.url_rule is None:
+        # La direccion no existe: responde la pagina 404
+        return None
+    if "usuarioId" not in session:
+        return redirect("/login")
+    if not permitido(session.get("rol"), request.path, request.method):
+        return render_template("error.html", codigo=403, titulo="Sin permiso",
+                               mensaje="Su rol (" + session.get("rol", "") + ") no puede abrir esta pagina."), 403
+    return None
+
+
+def tipoArchivo(nombre):
+    # Dice como mostrar un archivo en el navegador segun su extension
+    nombre = nombre.lower()
+    if nombre.endswith(".pdf"):
+        return "pdf"
+    elif nombre.endswith(tuple(EXTENSIONES_IMAGEN)):
+        return "imagen"
+    else:
+        return "word"
 
 
 # ---------------------------------------------------------------------
@@ -57,14 +115,36 @@ def obtenerPerfiles(conexion):
     return perfiles
 
 
-def validarEmpleado(datos, perfiles):
+# Consulta de empleados con el nombre de su departamento (JOIN).
+# Se le agrega al final el WHERE o el ORDER BY que haga falta.
+SQL_EMPLEADOS = ("SELECT e.id, e.nombre, e.perfil, e.departamentoId, dep.nombre AS departamento, "
+                 "e.fechaIngreso FROM empleados e "
+                 "JOIN departamentos dep ON dep.id = e.departamentoId ")
+
+
+def obtenerDepartamentos(conexion):
+    # Lista de departamentos para el menu desplegable de los formularios
+    cursor = conexion.cursor(dictionary=True)
+    cursor.execute("SELECT id, nombre FROM departamentos ORDER BY nombre")
+    departamentos = cursor.fetchall()
+    cursor.close()
+    return departamentos
+
+
+def validarEmpleado(datos, perfiles, departamentos):
     # Devuelve el mensaje de error, o "" si los datos son correctos
-    if datos["nombre"] == "" or datos["departamento"] == "" or datos["fechaIngreso"] == "":
+    if datos["nombre"] == "" or datos["departamentoId"] == "" or datos["fechaIngreso"] == "":
         return "Todos los campos son obligatorios."
     if not datos["nombre"].replace(" ", "").isalpha():
         return "El nombre solo puede tener letras y espacios."
     if datos["perfil"] not in perfiles:
         return "Perfil no reconocido. Perfiles validos: " + ", ".join(perfiles)
+    # El departamento debe ser uno de la lista guardada en la base de datos
+    idsDepartamentos = []
+    for departamento in departamentos:
+        idsDepartamentos.append(str(departamento["id"]))
+    if datos["departamentoId"] not in idsDepartamentos:
+        return "Elija un departamento de la lista."
     try:
         fecha = datetime.strptime(datos["fechaIngreso"], "%Y-%m-%d").date()
     except ValueError:
@@ -79,46 +159,19 @@ def validarArchivo(archivo):
     # Devuelve (error, nombreOriginal, contenido). Si error no es "", no se guarda nada.
     if archivo is None or archivo.filename == "":
         return "Elija un archivo para subir.", "", None
-
     # Nombre original sin la ruta de la carpeta (algunos navegadores la envian)
     nombreOriginal = archivo.filename.replace("\\", "/").split("/")[-1]
-    if len(nombreOriginal) > 255:
-        return "El nombre del archivo es demasiado largo (maximo 255 caracteres).", "", None
-
-    # La extension se compara en minusculas: .PDF y .pdf son validas
-    extensionValida = False
-    for extension in EXTENSIONES_PERMITIDAS:
-        if nombreOriginal.lower().endswith(extension):
-            extensionValida = True
-    if not extensionValida:
-        return "Tipo de archivo no permitido. Solo se aceptan PDF o Word (.pdf, .doc, .docx).", "", None
-
     contenido = archivo.read()
-    if len(contenido) == 0:
-        return "El archivo esta vacio (0 bytes).", "", None
-    if len(contenido) > TAMANO_MAXIMO:
-        return ("El archivo pesa " + formatoKb(len(contenido)) + " y el maximo permitido es "
-                + str(TAMANO_MAXIMO_KB) + " KB."), "", None
+    # La regla (extension, vacio, tamano) esta en reglas.py
+    error = validarNombreTamano(nombreOriginal, len(contenido))
+    if error != "":
+        return error, "", None
     return "", nombreOriginal, contenido
 
 
-def validarVencimiento(texto, requiereVencimiento):
-    # Devuelve (error, fecha). La fecha es None si el documento no la necesita.
-    if texto == "":
-        if requiereVencimiento:
-            return "La fecha de vencimiento es obligatoria para este documento.", None
-        return "", None
-    try:
-        fecha = datetime.strptime(texto, "%Y-%m-%d").date()
-    except ValueError:
-        return "La fecha de vencimiento no es valida (formato AAAA-MM-DD).", None
-    if fecha.year < 2000 or fecha.year > 2100:
-        return "La fecha de vencimiento esta fuera de rango.", None
-    return "", fecha
-
-
 def guardarArchivo(cursor, documentoId, nombreOriginal, contenido, fechaVencimiento):
-    # Nunca reemplaza: calcula la version siguiente y guarda un registro nuevo
+    # Nunca reemplaza: calcula la version siguiente y guarda un registro nuevo.
+    # Bitacora (guia 12): subidoPor guarda el id de la cuenta que subio el archivo.
     cursor.execute("SELECT MAX(version) AS ultima FROM archivos WHERE documentoId = %s", (documentoId,))
     fila = cursor.fetchone()
     if fila["ultima"] is None:
@@ -126,36 +179,31 @@ def guardarArchivo(cursor, documentoId, nombreOriginal, contenido, fechaVencimie
     else:
         version = fila["ultima"] + 1
     cursor.execute(
-        "INSERT INTO archivos (documentoId, version, nombreOriginal, tamano, contenido, fechaVencimiento) "
-        "VALUES (%s, %s, %s, %s, %s, %s)",
-        (documentoId, version, nombreOriginal, len(contenido), contenido, fechaVencimiento)
+        "INSERT INTO archivos (documentoId, version, nombreOriginal, tamano, contenido, fechaVencimiento, subidoPor) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        (documentoId, version, nombreOriginal, len(contenido), contenido, fechaVencimiento,
+         session.get("usuarioId"))
     )
     return version
-
-
-def estadoArchivo(archivo, versionMaxima):
-    # Regla del reto: cada version es vigente, vencida o version anterior
-    if archivo["version"] < versionMaxima:
-        return "version anterior"
-    elif archivo["fechaVencimiento"] is not None and archivo["fechaVencimiento"] < date.today():
-        return "vencido"
-    else:
-        return "vigente"
 
 
 def obtenerDocumentos(conexion, empleadoId=None):
     # Documentos del expediente (JOIN de 3 tablas) con sus versiones subidas.
     # Si se manda empleadoId, solo trae los de ese empleado.
     cursor = conexion.cursor(dictionary=True)
-    sqlDocumentos = ("SELECT d.id, d.empleadoId, e.nombre, e.perfil, e.departamento, "
+    sqlDocumentos = ("SELECT d.id, d.empleadoId, e.nombre, e.perfil, dep.nombre AS departamento, "
                      "t.nombre AS documento, t.requiereVencimiento "
                      "FROM documentos d "
                      "JOIN empleados e ON e.id = d.empleadoId "
+                     "JOIN departamentos dep ON dep.id = e.departamentoId "
                      "JOIN tipos_documento t ON t.id = d.tipoDocumentoId ")
     # Los listados NO traen la columna contenido: solo los datos que se muestran
+    # Bitacora: LEFT JOIN con usuarios para saber quien subio cada version
+    # (LEFT porque los archivos subidos antes de la guia 12 no tienen subidoPor)
     sqlArchivos = ("SELECT a.id, a.documentoId, a.version, a.nombreOriginal, a.tamano, "
-                   "a.fechaVencimiento, a.fechaSubida "
-                   "FROM archivos a JOIN documentos d ON d.id = a.documentoId ")
+                   "a.fechaVencimiento, a.fechaSubida, u.nombre AS subidoPor "
+                   "FROM archivos a JOIN documentos d ON d.id = a.documentoId "
+                   "LEFT JOIN usuarios u ON u.id = a.subidoPor ")
     if empleadoId is None:
         cursor.execute(sqlDocumentos + "ORDER BY e.nombre, d.id")
         documentos = cursor.fetchall()
@@ -184,6 +232,7 @@ def obtenerDocumentos(conexion, empleadoId=None):
             versionMaxima = versiones[0]["version"]
             for archivo in versiones:
                 archivo["estado"] = estadoArchivo(archivo, versionMaxima)
+                archivo["tipo"] = tipoArchivo(archivo["nombreOriginal"])
             documento["actual"] = versiones[0]
             documento["estado"] = versiones[0]["estado"]
             documento["version"] = versionMaxima
@@ -192,22 +241,10 @@ def obtenerDocumentos(conexion, empleadoId=None):
     return documentos
 
 
-def evaluarEstado(vigentes, subidos, requeridos):
-    # Clasificacion del expediente con los archivos realmente subidos
-    if subidos == 0:
-        return "sin iniciar"
-    elif vigentes < requeridos:
-        return "incompleto"
-    elif vigentes == requeridos:
-        return "completo"
-    else:
-        return "error: documentos exceden el checklist"
-
-
 def obtenerExpedientes(conexion):
     # Recorre todos los empleados y cuenta sus documentos vigentes y vencidos
     cursor = conexion.cursor(dictionary=True)
-    cursor.execute("SELECT * FROM empleados ORDER BY nombre")
+    cursor.execute(SQL_EMPLEADOS + "ORDER BY e.nombre")
     empleados = cursor.fetchall()
     cursor.close()
     documentos = obtenerDocumentos(conexion)
@@ -252,6 +289,80 @@ def inicio():
     return redirect("/empleados")
 
 
+# LOGIN: revisa el usuario y la contrasena cifrada, y guarda los datos en la sesion
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    error = ""
+    usuario = ""
+    if request.method == "POST":
+        usuario = request.form.get("usuario", "").strip()
+        contrasena = request.form.get("contrasena", "")
+        if usuario == "" or contrasena == "":
+            error = "Escriba su usuario y su contrasena."
+        else:
+            conexion = conectar()
+            cursor = conexion.cursor(dictionary=True)
+            cursor.execute(
+                "SELECT id, usuario, contrasena, nombre, rol FROM usuarios WHERE usuario = %s",
+                (usuario,))
+            cuenta = cursor.fetchone()
+            cursor.close()
+            conexion.close()
+            # check_password_hash compara lo escrito con la contrasena cifrada
+            if cuenta is None or not check_password_hash(cuenta["contrasena"], contrasena):
+                error = "Usuario o contrasena incorrectos."
+            else:
+                session.clear()
+                session["usuarioId"] = cuenta["id"]
+                session["usuario"] = cuenta["usuario"]
+                session["rol"] = cuenta["rol"]
+                session["nombre"] = cuenta["nombre"]
+                flash("Bienvenida o bienvenido, " + cuenta["nombre"] + ".", "exito")
+                return redirect("/")
+    return render_template("login.html", error=error, usuario=usuario)
+
+
+@app.route("/logout")
+def logout():
+    # Salir borra todos los datos de la sesion
+    session.clear()
+    flash("Sesion cerrada.", "exito")
+    return redirect("/login")
+
+
+# CAMBIAR MI CONTRASENA (practica independiente de la guia 12).
+# Cualquier rol puede cambiar SU propia contrasena.
+@app.route("/clave", methods=["GET", "POST"])
+def cambiarClave():
+    errores = []
+    if request.method == "POST":
+        actual = request.form.get("actual", "")
+        nueva = request.form.get("nueva", "")
+        confirmacion = request.form.get("confirmacion", "")
+
+        conexion = conectar()
+        cursor = conexion.cursor(dictionary=True)
+        cursor.execute("SELECT contrasena FROM usuarios WHERE id = %s", (session["usuarioId"],))
+        cuenta = cursor.fetchone()
+
+        # Se juntan TODOS los errores para mostrarlos de una vez
+        if cuenta is None or not check_password_hash(cuenta["contrasena"], actual):
+            errores.append("La contrasena actual es incorrecta.")
+        errores = errores + validarClave(nueva, confirmacion)
+
+        if len(errores) == 0:
+            cursor.execute("UPDATE usuarios SET contrasena = %s WHERE id = %s",
+                           (generate_password_hash(nueva), session["usuarioId"]))
+            conexion.commit()
+        cursor.close()
+        conexion.close()
+
+        if len(errores) == 0:
+            flash("Contrasena actualizada.", "exito")
+            return redirect("/")
+    return render_template("clave.html", errores=errores)
+
+
 # CONSULTAR: listado de empleados con el estado de su expediente
 # MEJORA (Carlos Campos): busqueda por nombre, departamento o nombre de archivo
 @app.route("/empleados")
@@ -268,9 +379,10 @@ def listarEmpleados():
         cursor = conexion.cursor(dictionary=True)
         cursor.execute(
             "SELECT DISTINCT e.id FROM empleados e "
+            "JOIN departamentos dep ON dep.id = e.departamentoId "
             "LEFT JOIN documentos d ON d.empleadoId = e.id "
             "LEFT JOIN archivos a ON a.documentoId = d.id "
-            "WHERE e.nombre LIKE %s OR e.departamento LIKE %s OR a.nombreOriginal LIKE %s",
+            "WHERE e.nombre LIKE %s OR dep.nombre LIKE %s OR a.nombreOriginal LIKE %s",
             (patron, patron, patron)
         )
         filas = cursor.fetchall()
@@ -294,21 +406,23 @@ def listarEmpleados():
 # REGISTRAR: formulario para registrar un empleado (y, si se quiere, subir su DUI)
 @app.route("/empleados/nuevo", methods=["GET", "POST"])
 def registrarEmpleado():
+    soloAdmin()
     conexion = conectar()
     perfiles = obtenerPerfiles(conexion)
+    departamentos = obtenerDepartamentos(conexion)
     error = ""
-    datos = {"nombre": "", "perfil": "", "departamento": "", "fechaIngreso": "", "venceDui": ""}
+    datos = {"nombre": "", "perfil": "", "departamentoId": "", "fechaIngreso": "", "venceDui": ""}
 
     if request.method == "POST":
         datos["nombre"] = request.form.get("nombre", "").strip()
         datos["perfil"] = request.form.get("perfil", "").strip().lower()
-        datos["departamento"] = request.form.get("departamento", "").strip()
+        datos["departamentoId"] = request.form.get("departamentoId", "").strip()
         datos["fechaIngreso"] = request.form.get("fechaIngreso", "").strip()
         datos["venceDui"] = request.form.get("venceDui", "").strip()
         archivoDui = request.files.get("archivoDui")
 
         # 1. Validar los datos del empleado
-        error = validarEmpleado(datos, perfiles)
+        error = validarEmpleado(datos, perfiles, departamentos)
 
         # 2. El DUI es opcional al registrar; si se eligio un archivo, se valida
         subirDui = archivoDui is not None and archivoDui.filename != ""
@@ -321,8 +435,8 @@ def registrarEmpleado():
         if error == "":
             cursor = conexion.cursor(dictionary=True)
             cursor.execute(
-                "INSERT INTO empleados (nombre, perfil, departamento, fechaIngreso) VALUES (%s, %s, %s, %s)",
-                (datos["nombre"], datos["perfil"], datos["departamento"], datos["fechaIngreso"])
+                "INSERT INTO empleados (nombre, perfil, departamentoId, fechaIngreso) VALUES (%s, %s, %s, %s)",
+                (datos["nombre"], datos["perfil"], int(datos["departamentoId"]), datos["fechaIngreso"])
             )
             # id que MySQL le dio al empleado nuevo: es la llave foranea de sus documentos
             empleadoId = cursor.lastrowid
@@ -350,7 +464,7 @@ def registrarEmpleado():
 
     conexion.close()
     return render_template("nuevo.html", error=error, datos=datos, perfiles=perfiles,
-                           tamanoMaximo=TAMANO_MAXIMO_KB)
+                           departamentos=departamentos, tamanoMaximo=TAMANO_MAXIMO_KB)
 
 
 # CONSULTAR un expediente: documentos de un empleado con todas sus versiones
@@ -358,7 +472,7 @@ def registrarEmpleado():
 def verExpediente(empleadoId):
     conexion = conectar()
     cursor = conexion.cursor(dictionary=True)
-    cursor.execute("SELECT * FROM empleados WHERE id = %s", (empleadoId,))
+    cursor.execute(SQL_EMPLEADOS + "WHERE e.id = %s", (empleadoId,))
     empleado = cursor.fetchone()
     cursor.close()
     if empleado is None:
@@ -389,28 +503,30 @@ def verExpediente(empleadoId):
 # MODIFICAR: editar los datos de un empleado (el perfil no cambia porque define su checklist)
 @app.route("/empleados/editar/<int:empleadoId>", methods=["GET", "POST"])
 def editarEmpleado(empleadoId):
+    soloAdmin()
     conexion = conectar()
     cursor = conexion.cursor(dictionary=True)
-    cursor.execute("SELECT * FROM empleados WHERE id = %s", (empleadoId,))
+    cursor.execute(SQL_EMPLEADOS + "WHERE e.id = %s", (empleadoId,))
     empleado = cursor.fetchone()
     if empleado is None:
         cursor.close()
         conexion.close()
         abort(404)
 
+    departamentos = obtenerDepartamentos(conexion)
     error = ""
     datos = {"nombre": empleado["nombre"], "perfil": empleado["perfil"],
-             "departamento": empleado["departamento"], "fechaIngreso": str(empleado["fechaIngreso"])}
+             "departamentoId": str(empleado["departamentoId"]), "fechaIngreso": str(empleado["fechaIngreso"])}
 
     if request.method == "POST":
         datos["nombre"] = request.form.get("nombre", "").strip()
-        datos["departamento"] = request.form.get("departamento", "").strip()
+        datos["departamentoId"] = request.form.get("departamentoId", "").strip()
         datos["fechaIngreso"] = request.form.get("fechaIngreso", "").strip()
-        error = validarEmpleado(datos, [empleado["perfil"]])
+        error = validarEmpleado(datos, [empleado["perfil"]], departamentos)
         if error == "":
             cursor.execute(
-                "UPDATE empleados SET nombre = %s, departamento = %s, fechaIngreso = %s WHERE id = %s",
-                (datos["nombre"], datos["departamento"], datos["fechaIngreso"], empleadoId)
+                "UPDATE empleados SET nombre = %s, departamentoId = %s, fechaIngreso = %s WHERE id = %s",
+                (datos["nombre"], int(datos["departamentoId"]), datos["fechaIngreso"], empleadoId)
             )
             conexion.commit()
             cursor.close()
@@ -420,16 +536,18 @@ def editarEmpleado(empleadoId):
 
     cursor.close()
     conexion.close()
-    return render_template("editar_empleado.html", empleado=empleado, datos=datos, error=error)
+    return render_template("editar_empleado.html", empleado=empleado, datos=datos, error=error,
+                           departamentos=departamentos)
 
 
 # SUBIR ARCHIVO: formulario con enctype multipart/form-data.
 # Cada subida crea una version nueva; las anteriores se conservan.
 @app.route("/empleados/<int:empleadoId>/subir", methods=["GET", "POST"])
 def subirArchivo(empleadoId):
+    soloAdmin()
     conexion = conectar()
     cursor = conexion.cursor(dictionary=True)
-    cursor.execute("SELECT * FROM empleados WHERE id = %s", (empleadoId,))
+    cursor.execute(SQL_EMPLEADOS + "WHERE e.id = %s", (empleadoId,))
     empleado = cursor.fetchone()
     cursor.close()
     if empleado is None:
@@ -468,10 +586,12 @@ def subirArchivo(empleadoId):
             try:
                 version = guardarArchivo(cursor, documento["id"], nombreOriginal, contenido, fecha)
                 conexion.commit()
-            except mysql.connector.Error:
+            except mysql.connector.Error as errorMysql:
+                # Error que se espera (guia 12): MySQL rechaza el archivo. La persona ve
+                # el mensaje en la misma pagina en lugar de la pagina tecnica de Flask.
                 version = 0
-                error = ("MySQL no pudo guardar el archivo. Revise que max_allowed_packet "
-                         "en my.ini de XAMPP sea mayor que el archivo.")
+                error = ("MySQL no pudo guardar el archivo: " + str(errorMysql.msg) +
+                         ". Revise que max_allowed_packet en my.ini de XAMPP sea mayor que el archivo.")
             cursor.close()
             if error == "":
                 conexion.close()
@@ -485,20 +605,126 @@ def subirArchivo(empleadoId):
                            tamanoMaximo=TAMANO_MAXIMO_KB)
 
 
-# DESCARGA: busca el archivo por id y lo devuelve con su nombre original
-@app.route("/archivos/<int:archivoId>/descargar")
-def descargarArchivo(archivoId):
+def buscarArchivo(archivoId):
+    # Busca un archivo con su contenido; responde 404 si no existe.
+    # Es la unica consulta (junto con el ZIP) que trae la columna contenido.
     conexion = conectar()
     cursor = conexion.cursor(dictionary=True)
-    # Esta es la unica consulta que trae la columna contenido
     cursor.execute("SELECT nombreOriginal, contenido FROM archivos WHERE id = %s", (archivoId,))
     archivo = cursor.fetchone()
     cursor.close()
     conexion.close()
     if archivo is None:
         abort(404)
+    return archivo
+
+
+# DESCARGA: devuelve el archivo con su nombre original
+@app.route("/archivos/<int:archivoId>/descargar")
+def descargarArchivo(archivoId):
+    archivo = buscarArchivo(archivoId)
     return send_file(io.BytesIO(archivo["contenido"]), download_name=archivo["nombreOriginal"],
                      as_attachment=True)
+
+
+# QUITAR DOCUMENTO: el administrador borra una version subida por error.
+# Si era la version mas reciente, la anterior vuelve a ser la actual.
+@app.route("/archivos/<int:archivoId>/eliminar", methods=["POST"])
+def eliminarArchivo(archivoId):
+    soloAdmin()
+    conexion = conectar()
+    cursor = conexion.cursor(dictionary=True)
+    cursor.execute("SELECT a.version, a.nombreOriginal, d.empleadoId, t.nombre AS documento "
+                   "FROM archivos a JOIN documentos d ON d.id = a.documentoId "
+                   "JOIN tipos_documento t ON t.id = d.tipoDocumentoId WHERE a.id = %s", (archivoId,))
+    archivo = cursor.fetchone()
+    if archivo is None:
+        cursor.close()
+        conexion.close()
+        abort(404)
+    cursor.execute("DELETE FROM archivos WHERE id = %s", (archivoId,))
+    conexion.commit()
+    cursor.close()
+    conexion.close()
+    flash(archivo["documento"] + ": se quito la version " + str(archivo["version"]) +
+          " (" + archivo["nombreOriginal"] + ").", "exito")
+    return redirect("/empleados/" + str(archivo["empleadoId"]))
+
+
+# VER: igual que la descarga, pero el navegador lo muestra (PDF o imagen) en vez de bajarlo
+@app.route("/archivos/<int:archivoId>/ver")
+def verArchivo(archivoId):
+    archivo = buscarArchivo(archivoId)
+    return send_file(io.BytesIO(archivo["contenido"]), download_name=archivo["nombreOriginal"],
+                     as_attachment=False)
+
+
+# EXPEDIENTE CONSOLIDADO: todos los documentos del empleado en una sola pagina,
+# con la version actual de cada uno a la vista (PDF e imagenes)
+@app.route("/empleados/<int:empleadoId>/consolidado")
+def expedienteConsolidado(empleadoId):
+    conexion = conectar()
+    cursor = conexion.cursor(dictionary=True)
+    cursor.execute(SQL_EMPLEADOS + "WHERE e.id = %s", (empleadoId,))
+    empleado = cursor.fetchone()
+    cursor.close()
+    if empleado is None:
+        conexion.close()
+        abort(404)
+    documentos = obtenerDocumentos(conexion, empleadoId)
+    conexion.close()
+
+    # Contadores del expediente
+    vigentes = 0
+    vencidos = 0
+    pendientes = 0
+    for documento in documentos:
+        if documento["estado"] == "vigente":
+            vigentes = vigentes + 1
+        elif documento["estado"] == "vencido":
+            vencidos = vencidos + 1
+        else:
+            pendientes = pendientes + 1
+    estado = evaluarEstado(vigentes, vigentes + vencidos, len(documentos))
+
+    return render_template("consolidado.html", empleado=empleado, documentos=documentos,
+                           vigentes=vigentes, vencidos=vencidos, pendientes=pendientes,
+                           estado=estado, hoy=date.today())
+
+
+# ZIP: descarga juntos la version actual de todos los documentos del empleado
+@app.route("/empleados/<int:empleadoId>/consolidado/zip")
+def descargarConsolidado(empleadoId):
+    conexion = conectar()
+    cursor = conexion.cursor(dictionary=True)
+    cursor.execute(SQL_EMPLEADOS + "WHERE e.id = %s", (empleadoId,))
+    empleado = cursor.fetchone()
+    if empleado is None:
+        cursor.close()
+        conexion.close()
+        abort(404)
+    documentos = obtenerDocumentos(conexion, empleadoId)
+
+    # El ZIP se arma en memoria; cada archivo lleva el nombre del documento y su version
+    memoria = io.BytesIO()
+    cantidad = 0
+    with zipfile.ZipFile(memoria, "w") as zipArchivo:
+        for documento in documentos:
+            actual = documento["actual"]
+            if actual is not None:
+                cursor.execute("SELECT contenido FROM archivos WHERE id = %s", (actual["id"],))
+                fila = cursor.fetchone()
+                nombre = documento["documento"] + " - v" + str(actual["version"]) + " - " + actual["nombreOriginal"]
+                zipArchivo.writestr(nombre, fila["contenido"])
+                cantidad = cantidad + 1
+    cursor.close()
+    conexion.close()
+
+    if cantidad == 0:
+        flash("Este expediente todavia no tiene archivos para descargar.", "error")
+        return redirect("/empleados/" + str(empleadoId) + "/consolidado")
+    memoria.seek(0)
+    return send_file(memoria, download_name="Expediente " + empleado["nombre"] + ".zip", as_attachment=True)
 
 
 # LISTADO DE ARCHIVOS: todas las versiones subidas, de la mas reciente a la mas antigua
@@ -508,11 +734,12 @@ def listarArchivos():
     cursor = conexion.cursor(dictionary=True)
     cursor.execute(
         "SELECT a.id, a.documentoId, a.version, a.nombreOriginal, a.tamano, a.fechaVencimiento, "
-        "a.fechaSubida, e.id AS empleadoId, e.nombre, t.nombre AS documento "
+        "a.fechaSubida, e.id AS empleadoId, e.nombre, t.nombre AS documento, u.nombre AS subidoPor "
         "FROM archivos a "
         "JOIN documentos d ON d.id = a.documentoId "
         "JOIN empleados e ON e.id = d.empleadoId "
         "JOIN tipos_documento t ON t.id = d.tipoDocumentoId "
+        "LEFT JOIN usuarios u ON u.id = a.subidoPor "
         "ORDER BY e.nombre, d.id, a.version DESC"
     )
     filas = cursor.fetchall()
@@ -531,6 +758,7 @@ def listarArchivos():
     anteriores = 0
     for fila in filas:
         fila["estado"] = estadoArchivo(fila, maximas[fila["documentoId"]])
+        fila["tipo"] = tipoArchivo(fila["nombreOriginal"])
         if fila["estado"] == "vigente":
             vigentes = vigentes + 1
         elif fila["estado"] == "vencido":
@@ -584,20 +812,22 @@ def exportarCsv():
     salida = io.StringIO()
     escritor = csv.writer(salida)
     escritor.writerow(["Empleado", "Perfil", "Departamento", "Documento", "Estado", "Version actual",
-                       "Archivo", "Fecha de vencimiento", "Fecha de subida"])
+                       "Archivo", "Fecha de vencimiento", "Fecha de subida", "Subido por"])
     for documento in documentos:
         actual = documento["actual"]
         if actual is None:
             archivo = ""
             vence = ""
             subida = ""
+            subidoPor = ""
         else:
             archivo = actual["nombreOriginal"]
             vence = actual["fechaVencimiento"] or ""
             subida = actual["fechaSubida"]
+            subidoPor = actual["subidoPor"] or "-"
         escritor.writerow([documento["nombre"], documento["perfil"], documento["departamento"],
                            documento["documento"], documento["estado"], documento["version"],
-                           archivo, vence, subida])
+                           archivo, vence, subida, subidoPor])
 
     # utf-8-sig hace que Excel muestre bien las tildes
     return Response(salida.getvalue().encode("utf-8-sig"), mimetype="text/csv",
@@ -621,6 +851,7 @@ def expedienteJson(empleadoId):
 # documentos y, en cadena, todos sus archivos: no quedan huerfanos.
 @app.route("/empleados/eliminar/<int:empleadoId>", methods=["POST"])
 def eliminarEmpleado(empleadoId):
+    soloAdmin()
     conexion = conectar()
     cursor = conexion.cursor()
     cursor.execute("DELETE FROM empleados WHERE id = %s", (empleadoId,))
@@ -667,6 +898,50 @@ def resumen():
     return render_template("resumen.html", expedientes=mostrados, total=len(expedientes),
                            completos=completos, incompletos=incompletos, sinIniciar=sinIniciar,
                            conVencidos=conVencidos, filtro=filtro)
+
+
+# DEPARTAMENTOS: lista de departamentos y formulario para agregar uno nuevo.
+# Los departamentos agregados aparecen en el menu desplegable de los formularios.
+@app.route("/departamentos", methods=["GET", "POST"])
+def administrarDepartamentos():
+    conexion = conectar()
+    cursor = conexion.cursor(dictionary=True)
+    error = ""
+    nuevo = ""
+
+    if request.method == "POST":
+        soloAdmin()
+        nuevo = request.form.get("nombre", "").strip()
+        # Validaciones: no vacio, solo letras y espacios, largo maximo y sin repetir
+        if nuevo == "":
+            error = "Escriba el nombre del departamento."
+        elif not nuevo.replace(" ", "").isalpha():
+            error = "El nombre solo puede tener letras y espacios."
+        elif len(nuevo) > 60:
+            error = "El nombre puede tener maximo 60 caracteres."
+        else:
+            cursor.execute("SELECT id FROM departamentos WHERE nombre = %s", (nuevo,))
+            if cursor.fetchone() is not None:
+                error = "El departamento " + nuevo + " ya existe."
+
+        if error == "":
+            cursor.execute("INSERT INTO departamentos (nombre) VALUES (%s)", (nuevo,))
+            conexion.commit()
+            cursor.close()
+            conexion.close()
+            flash("Departamento " + nuevo + " agregado. Ya aparece en el menu de los formularios.", "exito")
+            return redirect("/departamentos")
+
+    # LEFT JOIN + COUNT: tambien aparecen los departamentos sin empleados (con 0)
+    cursor.execute(
+        "SELECT dep.id, dep.nombre, COUNT(e.id) AS empleados "
+        "FROM departamentos dep LEFT JOIN empleados e ON e.departamentoId = dep.id "
+        "GROUP BY dep.id, dep.nombre ORDER BY dep.nombre"
+    )
+    departamentos = cursor.fetchall()
+    cursor.close()
+    conexion.close()
+    return render_template("departamentos.html", departamentos=departamentos, error=error, nuevo=nuevo)
 
 
 # MEJORA (Diego Diaz): segundo reporte con contadores y acumuladores por departamento
@@ -766,10 +1041,94 @@ def alertasVencimiento():
                            porVencer=porVencer, alDia=alDia, diasAviso=DIAS_AVISO)
 
 
-# Pagina para cuando un empleado o un archivo no existe
+# USUARIOS: el administrador ve las cuentas, crea nuevas y elimina las que ya no sirven
+@app.route("/usuarios", methods=["GET", "POST"])
+def administrarUsuarios():
+    soloAdmin()
+    conexion = conectar()
+    cursor = conexion.cursor(dictionary=True)
+    error = ""
+    datos = {"usuario": "", "nombre": "", "rol": "visualizador"}
+
+    if request.method == "POST":
+        datos["usuario"] = request.form.get("usuario", "").strip().lower()
+        datos["nombre"] = request.form.get("nombre", "").strip()
+        contrasena = request.form.get("contrasena", "")
+        datos["rol"] = request.form.get("rol", "")
+
+        # Validaciones
+        if datos["usuario"] == "" or datos["nombre"] == "" or contrasena == "":
+            error = "Escriba el usuario, el nombre y la contrasena."
+        elif not datos["usuario"].isalnum():
+            error = "El usuario solo puede tener letras y numeros, sin espacios."
+        elif len(validarClave(contrasena, contrasena)) > 0:
+            # Misma regla que /clave: 8 caracteres o mas, con letras y numeros
+            error = " ".join(validarClave(contrasena, contrasena))
+        elif datos["rol"] not in ROLES:
+            error = "Elija un rol valido."
+        else:
+            cursor.execute("SELECT id FROM usuarios WHERE usuario = %s", (datos["usuario"],))
+            if cursor.fetchone() is not None:
+                error = "El usuario " + datos["usuario"] + " ya existe."
+
+        if error == "":
+            # La contrasena se guarda cifrada, nunca como texto
+            cursor.execute("INSERT INTO usuarios (usuario, contrasena, nombre, rol) VALUES (%s, %s, %s, %s)",
+                           (datos["usuario"], generate_password_hash(contrasena), datos["nombre"], datos["rol"]))
+            conexion.commit()
+            cursor.close()
+            conexion.close()
+            flash("Cuenta " + datos["usuario"] + " creada.", "exito")
+            return redirect("/usuarios")
+
+    cursor.execute("SELECT id, usuario, nombre, rol FROM usuarios ORDER BY rol, usuario")
+    usuarios = cursor.fetchall()
+    cursor.close()
+    conexion.close()
+    return render_template("usuarios.html", usuarios=usuarios, datos=datos, error=error)
+
+
+@app.route("/usuarios/eliminar/<int:usuarioId>", methods=["POST"])
+def eliminarUsuario(usuarioId):
+    soloAdmin()
+    # No se permite borrar la cuenta con la que se esta trabajando
+    if usuarioId == session.get("usuarioId"):
+        flash("No puede eliminar su propia cuenta.", "error")
+        return redirect("/usuarios")
+    conexion = conectar()
+    cursor = conexion.cursor()
+    cursor.execute("DELETE FROM usuarios WHERE id = %s", (usuarioId,))
+    conexion.commit()
+    cursor.close()
+    conexion.close()
+    flash("Cuenta eliminada.", "exito")
+    return redirect("/usuarios")
+
+
+# Pagina para cuando alguien entra a algo que su rol no permite
+@app.errorhandler(403)
+def prohibido(error):
+    return render_template("403.html"), 403
+
+
+# Pagina para cuando un empleado, un archivo o una direccion no existe
 @app.errorhandler(404)
 def noEncontrado(error):
     return render_template("404.html"), 404
+
+
+# Errores de toda la app (guia 12): si MySQL esta apagado o rechaza algo en
+# cualquier pagina, la persona ve un mensaje claro en lugar de la pagina tecnica
+@app.errorhandler(mysql.connector.Error)
+def errorDeBase(error):
+    return render_template("error.html", codigo=500, titulo="No se pudo hablar con la base de datos",
+                           mensaje="Revise que MySQL este encendido en XAMPP. Detalle: " + str(error.msg)), 500
+
+
+@app.errorhandler(500)
+def errorInterno(error):
+    return render_template("error.html", codigo=500, titulo="Error del sistema",
+                           mensaje="Algo fallo al procesar la pagina. Intente de nuevo."), 500
 
 
 # El servidor se inicia al final, despues de definir TODAS las rutas

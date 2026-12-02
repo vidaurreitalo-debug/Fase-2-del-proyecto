@@ -1,6 +1,6 @@
 -- =====================================================================
 -- Expedientes Digitales - Hospital de Diagnostico (Tarea 3)
--- Crea la base de datos, sus 5 tablas relacionadas y carga datos de ejemplo.
+-- Crea la base de datos, sus 7 tablas relacionadas y carga datos de ejemplo.
 -- Se importa en phpMyAdmin (pestana Importar). Se puede importar varias veces.
 -- =====================================================================
 
@@ -9,8 +9,10 @@ USE hospital;
 
 -- 1. Borrar las tablas si ya existian (primero las hijas, despues las padres)
 DROP TABLE IF EXISTS archivos;
+DROP TABLE IF EXISTS usuarios;
 DROP TABLE IF EXISTS documentos;
 DROP TABLE IF EXISTS empleados;
+DROP TABLE IF EXISTS departamentos;
 DROP TABLE IF EXISTS checklist;
 DROP TABLE IF EXISTS tipos_documento;
 
@@ -34,16 +36,24 @@ CREATE TABLE checklist (
     FOREIGN KEY (tipoDocumentoId) REFERENCES tipos_documento(id)
 ) ENGINE=InnoDB;
 
--- 4. empleados: tabla principal
+-- 4. departamentos: lista de departamentos del hospital.
+--    Desde el sistema se pueden agregar mas (pagina /departamentos).
+CREATE TABLE departamentos (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    nombre VARCHAR(60) NOT NULL UNIQUE
+) ENGINE=InnoDB;
+
+-- 5. empleados: tabla principal. Cada empleado pertenece a un departamento.
 CREATE TABLE empleados (
     id INT AUTO_INCREMENT PRIMARY KEY,
     nombre VARCHAR(80) NOT NULL,
     perfil VARCHAR(20) NOT NULL,
-    departamento VARCHAR(60) NOT NULL,
-    fechaIngreso DATE NOT NULL
+    departamentoId INT NOT NULL,
+    fechaIngreso DATE NOT NULL,
+    FOREIGN KEY (departamentoId) REFERENCES departamentos(id)
 ) ENGINE=InnoDB;
 
--- 5. documentos: el expediente de cada empleado (un registro por cada
+-- 6. documentos: el expediente de cada empleado (un registro por cada
 --    documento de su checklist). Su estado ya no se escribe a mano:
 --    se calcula con los archivos realmente subidos.
 --    ON DELETE CASCADE: al eliminar un empleado se borran sus documentos.
@@ -56,7 +66,23 @@ CREATE TABLE documentos (
     FOREIGN KEY (tipoDocumentoId) REFERENCES tipos_documento(id)
 ) ENGINE=InnoDB;
 
--- 6. archivos: cada version subida de un documento (PDF o Word).
+-- 6b. usuarios: cuentas para entrar al sistema (login).
+--     rol 'administrador' = Recursos Humanos: ve todo, registra, modifica,
+--                            sube y quita documentos, y crea las cuentas.
+--     rol 'visualizador'  = Direccion, jefaturas o auditoria: solo mira y
+--                            descarga; no puede cambiar nada.
+--     La contrasena NO se guarda en texto: se guarda cifrada (hash).
+--     Se crea antes de archivos porque archivos.subidoPor apunta a
+--     usuarios.id (bitacora de quien subio cada version, guia 12).
+CREATE TABLE usuarios (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    usuario VARCHAR(40) NOT NULL UNIQUE,
+    contrasena VARCHAR(255) NOT NULL,
+    nombre VARCHAR(80) NOT NULL,
+    rol VARCHAR(20) NOT NULL
+) ENGINE=InnoDB;
+
+-- 7. archivos: cada version subida de un documento (PDF o Word).
 --    Subir de nuevo NO reemplaza: se inserta una fila con version + 1.
 --    ON DELETE CASCADE: al borrar el documento (o el empleado) se borran
 --    sus archivos, asi no quedan archivos huerfanos.
@@ -69,11 +95,15 @@ CREATE TABLE archivos (
     contenido LONGBLOB NOT NULL,
     fechaVencimiento DATE NULL,
     fechaSubida DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    subidoPor INT NULL,
     UNIQUE (documentoId, version),
-    FOREIGN KEY (documentoId) REFERENCES documentos(id) ON DELETE CASCADE
+    FOREIGN KEY (documentoId) REFERENCES documentos(id) ON DELETE CASCADE,
+    FOREIGN KEY (subidoPor) REFERENCES usuarios(id) ON DELETE SET NULL
 ) ENGINE=InnoDB;
+-- subidoPor (guia 12): cuenta que subio la version. ON DELETE SET NULL:
+-- si se elimina la cuenta, el archivo se conserva con la bitacora en blanco.
 
--- 7. Catalogo de documentos (ids 1 a 8)
+-- 8. Catalogo de documentos (ids 1 a 8)
 INSERT INTO tipos_documento (nombre, requiereVencimiento) VALUES
 ('DUI', 1),
 ('Titulo academico', 0),
@@ -84,7 +114,7 @@ INSERT INTO tipos_documento (nombre, requiereVencimiento) VALUES
 ('Solvencia de la PNC', 0),
 ('Certificado de salud', 0);
 
--- 8. Checklist: 5 documentos para administrativo y 7 para medico.
+-- 9. Checklist: 5 documentos para administrativo y 7 para medico.
 --    Los documentos comunes (DUI, antecedentes, solvencia y certificado)
 --    usan el MISMO id en los dos perfiles.
 INSERT INTO checklist (perfil, tipoDocumentoId) VALUES
@@ -101,16 +131,29 @@ INSERT INTO checklist (perfil, tipoDocumentoId) VALUES
 ('medico', 7),
 ('medico', 8);
 
--- 9. Empleados de ejemplo (ids 1 a 6)
-INSERT INTO empleados (nombre, perfil, departamento, fechaIngreso) VALUES
-('Ana Lopez', 'administrativo', 'Recursos Humanos', '2024-02-12'),
-('Luis Martinez', 'medico', 'Radiologia', '2023-08-01'),
-('Sofia Hernandez', 'administrativo', 'Facturacion', '2025-01-20'),
-('Carlos Ramirez', 'medico', 'Laboratorio clinico', '2026-10-01'),
-('Marta Rivas', 'medico', 'Ultrasonografia', '2022-05-16'),
-('Pedro Alvarado', 'administrativo', 'Admision', '2026-09-28');
+-- 10. Lista basica de departamentos (ids 1 a 10)
+INSERT INTO departamentos (nombre) VALUES
+('Recursos Humanos'),
+('Radiologia'),
+('Facturacion'),
+('Laboratorio clinico'),
+('Ultrasonografia'),
+('Admision'),
+('Emergencia'),
+('Enfermeria'),
+('Farmacia'),
+('Pediatria');
 
--- 10. Expediente de cada empleado: un documento por cada fila del checklist
+-- 11. Empleados de ejemplo (ids 1 a 6); el ultimo numero es su departamentoId
+INSERT INTO empleados (nombre, perfil, departamentoId, fechaIngreso) VALUES
+('Ana Lopez', 'administrativo', 1, '2024-02-12'),
+('Luis Martinez', 'medico', 2, '2023-08-01'),
+('Sofia Hernandez', 'administrativo', 3, '2025-01-20'),
+('Carlos Ramirez', 'medico', 4, '2026-10-01'),
+('Marta Rivas', 'medico', 5, '2022-05-16'),
+('Pedro Alvarado', 'administrativo', 6, '2026-09-28');
+
+-- 12. Expediente de cada empleado: un documento por cada fila del checklist
 --     de su perfil (5 para administrativos y 7 para medicos = 36 documentos).
 INSERT INTO documentos (empleadoId, tipoDocumentoId)
 SELECT e.id, c.tipoDocumentoId
@@ -119,3 +162,12 @@ ORDER BY e.id, c.id;
 
 -- La tabla archivos empieza vacia: los archivos se suben desde el navegador.
 -- (No se guardan archivos reales en este script.)
+
+-- 13. Usuarios de ejemplo (las contrasenas estan cifradas con werkzeug):
+--     admin     / admin123     -> administrador (Recursos Humanos)
+--     direccion / direccion123 -> visualizador (Direccion Medica)
+--     auditoria / auditoria123 -> visualizador (Auditoria Interna)
+INSERT INTO usuarios (usuario, contrasena, nombre, rol) VALUES
+('admin', 'pbkdf2:sha256:1000000$M4YW3RC19KttWlFp$6e78aa4e5664591ee261bc6bca7215fa0c9f6a2135c2cb8c2dce2a139ab60de4', 'Recursos Humanos', 'administrador'),
+('direccion', 'pbkdf2:sha256:1000000$G9uvH3iB2XQMrmow$3b76613091f8baf07cb0ac218f22fb1acdc0faead178eb2fac3fa90826ceaf65', 'Direccion Medica', 'visualizador'),
+('auditoria', 'pbkdf2:sha256:1000000$gkQcRokrBC2ahfVR$f79684c898df063817bf3dffa589fca0370110c9902b9133793c9ac3ad1649dc', 'Auditoria Interna', 'visualizador');

@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block titulo %}Iniciar sesion{% endblock %}
+{% block contenido %}
+<div class="login">
+  <form method="POST" action="/login" class="formulario">
+    <h1>Iniciar sesion</h1>
+    <p class="subtitulo">Sistema de Expedientes Digitales de Recursos Humanos.</p>
+    {% if error %}<p class="aviso error">{{ error }}</p>{% endif %}
+    <label for="usuario">Usuario</label>
+    <input type="text" id="usuario" name="usuario" value="{{ usuario }}" autofocus>
+    <label for="contrasena">Contrasena</label>
+    <input type="password" id="contrasena" name="contrasena">
+    <div class="botones">
+      <button type="submit">Entrar</button>
+    </div>
+  </form>
+  <div class="caja-info">
+    <h3>¿Quien entra con cada rol?</h3>
+    <ul>
+      <li><strong>Administrador:</strong> el personal de Recursos Humanos. Ve todo, registra y modifica empleados, sube y quita documentos, y crea las cuentas.</li>
+      <li><strong>Visualizador:</strong> la Direccion, las jefaturas o auditoria. Consulta los expedientes, los reportes y el consolidado, y descarga los documentos, pero no puede cambiar nada.</li>
+    </ul>
+    <p class="ayuda">Cuentas de prueba: admin / admin123 · direccion / direccion123 · auditoria / auditoria123</p>
+  </div>
+</div>
+{% endblock %}
