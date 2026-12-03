@@ -6,7 +6,7 @@
     <h1>Empleados</h1>
     <p class="subtitulo">Estado del expediente de cada empleado segun los archivos que ha subido.</p>
   </div>
-  <a class="boton" href="/empleados/nuevo">+ Registrar empleado</a>
+  {% if esAdmin %}<a class="boton" href="/empleados/nuevo">+ Registrar empleado</a>{% endif %}
 </div>
 
 <form method="GET" action="/empleados" class="busqueda">
@@ -41,9 +41,11 @@
     <td>
       <div class="acciones">
       <a class="boton pequeno" href="/empleados/{{ expediente.id }}">Ver expediente</a>
+      {% if esAdmin %}
       <form method="POST" action="/empleados/eliminar/{{ expediente.id }}" onsubmit="return confirm('¿Eliminar a {{ expediente.nombre }} con todo su expediente y sus archivos?');">
         <button type="submit" class="pequeno peligro">Eliminar</button>
       </form>
+      {% endif %}
       </div>
     </td>
   </tr>

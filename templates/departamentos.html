@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block titulo %}Departamentos{% endblock %}
+{% block contenido %}
+<h1>Departamentos</h1>
+<p class="subtitulo">Los departamentos de esta lista aparecen en el menu desplegable al registrar o editar un empleado.</p>
+
+<div class="dos-columnas">
+  {% if esAdmin %}
+  <form method="POST" action="/departamentos" class="formulario">
+    <h3>Agregar departamento</h3>
+    {% if error %}<p class="aviso error">{{ error }}</p>{% endif %}
+    <label for="nombre">Nombre del departamento</label>
+    <input type="text" id="nombre" name="nombre" value="{{ nuevo }}" placeholder="Por ejemplo: Cardiologia">
+    <div class="botones">
+      <button type="submit">Agregar</button>
+    </div>
+  </form>
+  {% endif %}
+
+  <div class="tabla columna-ancha">
+  <table>
+    <tr>
+      <th>Departamento</th>
+      <th>Empleados</th>
+    </tr>
+    {% for departamento in departamentos %}
+    <tr>
+      <td>{{ departamento.nombre }}</td>
+      <td>{{ departamento.empleados }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  </div>
+</div>
+{% endblock %}

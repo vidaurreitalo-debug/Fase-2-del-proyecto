@@ -7,27 +7,84 @@
 <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body>
-<header class="barra">
-  <a class="marca" href="/empleados">
+{% set ruta = request.path %}
+
+<!-- Barra superior delgada -->
+<div class="barra-superior">
+  <span>Recursos Humanos · Sistema de Expedientes Digitales</span>
+  <span>Uso interno</span>
+</div>
+
+<!-- Encabezado con el logo y el menu -->
+<header class="encabezado-sitio">
+  <a class="marca" href="/">
     <span class="logo">+</span>
-    <span>Hospital de Diagnostico<small>Expedientes Digitales</small></span>
+    <span class="marca-texto">HOSPITAL DE<strong>DIAGNOSTICO</strong></span>
   </a>
-  <nav>
-    <a href="/empleados" class="{% if request.path == '/empleados' or request.path.startswith('/empleados/') and request.path != '/empleados/nuevo' %}activo{% endif %}">Empleados</a>
-    <a href="/empleados/nuevo" class="{% if request.path == '/empleados/nuevo' %}activo{% endif %}">Registrar</a>
-    <a href="/documentos" class="{% if request.path == '/documentos' %}activo{% endif %}">Documentos</a>
-    <a href="/archivos" class="{% if request.path == '/archivos' %}activo{% endif %}">Archivos</a>
-    <a href="/vencimientos" class="{% if request.path == '/vencimientos' %}activo{% endif %}">Vencimientos</a>
-    <a href="/resumen" class="{% if request.path == '/resumen' %}activo{% endif %}">Resumen</a>
-    <a href="/reporte/departamentos" class="{% if request.path == '/reporte/departamentos' %}activo{% endif %}">Por departamento</a>
+
+  {% if session.usuarioId %}
+  <nav class="menu">
+    <a href="/empleados" class="{% if ruta == '/empleados' or (ruta.startswith('/empleados/') and ruta != '/empleados/nuevo') %}activo{% endif %}">Empleados</a>
+    {% if esAdmin %}
+    <!-- Registrar solo lo ve el administrador -->
+    <a href="/empleados/nuevo" class="{% if ruta == '/empleados/nuevo' %}activo{% endif %}">Registrar</a>
+    {% endif %}
+
+    <!-- Submenu: se despliega al pasar el mouse (o al tocarlo en el celular) -->
+    <div class="menu-grupo">
+      <span tabindex="0" class="{% if ruta in ['/documentos', '/archivos', '/vencimientos'] %}activo{% endif %}">Documentos ▾</span>
+      <div class="submenu">
+        <a href="/documentos">Documentos por empleado</a>
+        <a href="/archivos">Archivos subidos</a>
+        <a href="/vencimientos">Alertas de vencimiento</a>
+      </div>
+    </div>
+
+    <div class="menu-grupo">
+      <span tabindex="0" class="{% if ruta in ['/resumen', '/reporte/departamentos'] %}activo{% endif %}">Reportes ▾</span>
+      <div class="submenu">
+        <a href="/resumen">Resumen de expedientes</a>
+        <a href="/reporte/departamentos">Reporte por departamento</a>
+      </div>
+    </div>
+
+    {% if esAdmin %}
+    <div class="menu-grupo">
+      <span tabindex="0" class="{% if ruta in ['/departamentos', '/usuarios'] %}activo{% endif %}">Administrar ▾</span>
+      <div class="submenu">
+        <a href="/departamentos">Departamentos</a>
+        <a href="/usuarios">Usuarios y accesos</a>
+      </div>
+    </div>
+    {% else %}
+    <a href="/departamentos" class="{% if ruta == '/departamentos' %}activo{% endif %}">Departamentos</a>
+    {% endif %}
+
+    <!-- Quien inicio sesion y boton para salir -->
+    <div class="menu-grupo">
+      <span tabindex="0" class="cuenta">{{ session.usuario }}{% if not esAdmin %} <em class="solo-lectura">solo lectura</em>{% endif %} ▾</span>
+      <div class="submenu submenu-derecha">
+        <p class="cuenta-datos"><strong>{{ session.nombre }}</strong><br>Rol: {{ session.rol }}</p>
+        <a href="/clave">Mi contrasena</a>
+        <a href="/logout">Cerrar sesion</a>
+      </div>
+    </div>
   </nav>
+  {% endif %}
 </header>
+
 <main>
   {% for categoria, mensaje in get_flashed_messages(with_categories=true) %}
   <p class="aviso {{ categoria }}">{{ mensaje }}</p>
   {% endfor %}
   {% block contenido %}{% endblock %}
 </main>
-<footer class="pie">Hospital de Diagnostico · Expedientes Digitales · Tarea 3 de Fundamentos de Programacion</footer>
+
+<footer class="pie">
+  <strong>HOSPITAL DE DIAGNOSTICO</strong>
+  <span>Sistema de Expedientes Digitales · Proyecto academico de Fundamentos de Programacion</span>
+  <!-- Reto 1 de la guia 13: nombre del equipo y fecha de hoy -->
+  <span>Equipo: Diego Peralta, Maria Guirola, Italo Vidaurre y Carlos Campos · {{ hoy|fecha }}</span>
+</footer>
 </body>
 </html>

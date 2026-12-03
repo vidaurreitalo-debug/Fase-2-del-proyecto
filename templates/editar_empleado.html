@@ -11,8 +11,14 @@
   <label>Perfil</label>
   <input type="text" value="{{ empleado.perfil }}" disabled>
 
-  <label for="departamento">Departamento</label>
-  <input type="text" id="departamento" name="departamento" value="{{ datos.departamento }}">
+  <label for="departamentoId">Departamento</label>
+  <select id="departamentoId" name="departamentoId">
+    <option value="">Seleccione un departamento</option>
+    {% for departamento in departamentos %}
+    <option value="{{ departamento.id }}" {% if departamento.id|string == datos.departamentoId %}selected{% endif %}>{{ departamento.nombre }}</option>
+    {% endfor %}
+  </select>
+  <p class="ayuda">¿No esta en la lista? <a href="/departamentos">Agregar un departamento</a></p>
 
   <label for="fechaIngreso">Fecha de ingreso</label>
   <input type="date" id="fechaIngreso" name="fechaIngreso" value="{{ datos.fechaIngreso }}">

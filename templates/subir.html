@@ -19,7 +19,7 @@
     </select>
 
     <label for="archivo">Archivo</label>
-    <input type="file" id="archivo" name="archivo" accept=".pdf,.doc,.docx">
+    <input type="file" id="archivo" name="archivo" accept=".pdf,.doc,.docx,.jpg,.jpeg,.png">
     {% if error %}<p class="ayuda">Vuelva a elegir el archivo.</p>{% endif %}
 
     <label for="fechaVencimiento">Fecha de vencimiento</label>
@@ -34,7 +34,7 @@
   <div class="caja-info">
     <h3>Reglas de la subida</h3>
     <ul>
-      <li>Solo archivos <strong>PDF o Word</strong> (.pdf, .doc, .docx).</li>
+      <li>Archivos <strong>PDF, Word o imagen</strong> (.pdf, .doc, .docx, .jpg, .jpeg, .png). Una foto o un escaneo del documento sirve.</li>
       <li>Tamano maximo: <strong>{{ tamanoMaximo }} KB</strong>. No se aceptan archivos vacios.</li>
       <li>La fecha de vencimiento es <strong>obligatoria para el DUI</strong> y opcional para los demas.</li>
       <li>Subir de nuevo un documento crea una <strong>version nueva</strong>; la anterior se conserva.</li>

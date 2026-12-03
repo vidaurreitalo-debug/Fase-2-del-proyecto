@@ -29,7 +29,7 @@
     <td>{{ alerta.fechaVencimiento|fecha }}</td>
     <td>{% if alerta.dias < 0 %}vencio hace {{ -alerta.dias }} dia(s){% else %}{{ alerta.dias }}{% endif %}</td>
     <td><span class="estado {{ alerta.alerta|replace(' ', '-') }}">{{ alerta.alerta }}</span></td>
-    <td>{% if alerta.alerta != 'al dia' %}<a class="boton pequeno" href="/empleados/{{ alerta.empleadoId }}/subir?documento={{ alerta.documentoId }}">Renovar</a>{% endif %}</td>
+    <td>{% if esAdmin and alerta.alerta != 'al dia' %}<a class="boton pequeno" href="/empleados/{{ alerta.empleadoId }}/subir?documento={{ alerta.documentoId }}">Renovar</a>{% endif %}</td>
   </tr>
   {% else %}
   <tr><td colspan="7" class="vacio">Ningun documento subido tiene fecha de vencimiento.</td></tr>
